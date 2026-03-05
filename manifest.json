@@ -1,0 +1,64 @@
+{
+  "manifest_version": 3,
+  "name": "Xportly",
+  "version": "2.0.0",
+  "description": "All-in-one image workflow — Optimize Canva exports (format, compress, resize) & send Freepik images to Google Drive via n8n webhook.",
+  "permissions": [
+    "activeTab",
+    "downloads",
+    "downloads.open",
+    "offscreen",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://*.canva.com/*",
+    "https://*.canva.cn/*",
+    "https://www.freepik.com/*",
+    "https://freepik.com/*",
+    "https://*.freepik.com/*",
+    "https://flow.intern-studio.com/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.canva.com/*", "https://*.canva.cn/*"],
+      "js": ["content-canva.js"],
+      "css": ["canva-overlay.css"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["https://www.freepik.com/*", "https://freepik.com/*"],
+      "js": ["content-freepik.js"],
+      "css": ["freepik-modal.css"],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["injector-canva.js"],
+      "matches": ["https://*.canva.com/*", "https://*.canva.cn/*"]
+    },
+    {
+      "resources": ["injector-freepik.js"],
+      "matches": ["https://www.freepik.com/*", "https://freepik.com/*"]
+    }
+  ],
+  "action": {
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
