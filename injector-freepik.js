@@ -39,6 +39,10 @@
       const blob = BLOB_STORE.get(href);
 
       if (blob) {
+        // Only intercept image blobs
+        if (!blob.type || !blob.type.startsWith("image/")) {
+          return _anchorClick.call(this);
+        }
         const reader = new FileReader();
         reader.onload = function () {
           window.dispatchEvent(
@@ -54,6 +58,10 @@
       fetch(href)
         .then((r) => r.blob())
         .then((fetchedBlob) => {
+          // Only intercept image blobs
+          if (!fetchedBlob.type || !fetchedBlob.type.startsWith("image/")) {
+            return _anchorClick.call(this);
+          }
           const reader = new FileReader();
           reader.onload = function () {
             window.dispatchEvent(

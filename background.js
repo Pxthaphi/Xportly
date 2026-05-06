@@ -1,10 +1,155 @@
 /**
- * Xportly v2.0 — Unified Background Service Worker
+ * Xportly v4.3 — Unified Background Service Worker
  * Handles both Canva (image optimization) and Freepik (webhook upload) workflows
  */
 
 // ===================== SHARED STATE =====================
 let offscreenDocumentCreated = false;
+
+// ===================== AUTH =====================
+const DASHBOARD_HOSTS = ["https://xflowly.intern-studio.com", "http://localhost:3000", "http://127.0.0.1:3000"];
+
+async function getActiveDashboardHost() {
+  for (const host of DASHBOARD_HOSTS) {
+    try {
+      const r = await fetch(`${host}/api/brands`, { method: "GET", signal: AbortSignal.timeout(2000) });
+      if (r.ok) return host;
+    } catch {}
+  }
+  return DASHBOARD_HOSTS[0];
+}
+
+async function getAuthToken() {
+  const data = await chrome.storage.local.get("xpAccessToken");
+  return data.xpAccessToken || null;
+}
+
+async function getAuthHeaders() {
+  const token = await getAuthToken();
+  if (!token) return {};
+  return { Authorization: `Bearer ${token}` };
+}
+
+async function fetchWithAuth(url, options = {}) {
+  const headers = { ...options.headers, ...(await getAuthHeaders()) };
+  return fetch(url, { ...options, headers });
+}
+
+async function startExtLogin() {
+  const code = crypto.randomUUID();
+  const host = await getActiveDashboardHost();
+
+  // Register code with server
+  await fetch(`${host}/api/auth/ext-token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+
+  // Open consent page as a popup window (like Google OAuth)
+  // Get current window to center the popup — scale based on screen size
+  const currentWindow = await chrome.windows.getCurrent();
+  const screenW = currentWindow.width || 1920;
+  const screenH = currentWindow.height || 1080;
+  const popupWidth = Math.max(480, Math.min(560, Math.round(screenW * 0.3)));
+  const popupHeight = Math.max(640, Math.min(820, Math.round(screenH * 0.7)));
+  const left = Math.round(currentWindow.left + (currentWindow.width - popupWidth) / 2);
+  const top = Math.round(currentWindow.top + (currentWindow.height - popupHeight) / 2);
+
+  const authWindow = await chrome.windows.create({
+    url: `${host}/ext-auth?code=${code}`,
+    type: "popup",
+    width: popupWidth,
+    height: popupHeight,
+    left,
+    top,
+  });
+
+  // Poll for token
+  return new Promise((resolve) => {
+    let attempts = 0;
+    const maxAttempts = 75; // 5 min at 4s interval
+    const interval = setInterval(async () => {
+      attempts++;
+      if (attempts > maxAttempts) {
+        clearInterval(interval);
+        resolve({ ok: false, error: "Login timeout" });
+        return;
+      }
+      try {
+        const resp = await fetch(`${host}/api/auth/ext-token?code=${code}`);
+        const data = await resp.json();
+        if (data.status === "ok" && data.accessToken) {
+          clearInterval(interval);
+          await chrome.storage.local.set({ xpAccessToken: data.accessToken });
+          // Fetch user info
+          const userResp = await fetch(`${host}/api/auth/me`, {
+            headers: { Authorization: `Bearer ${data.accessToken}` },
+          });
+          if (userResp.ok) {
+            const user = await userResp.json();
+            await chrome.storage.local.set({ xpUser: user });
+          }
+          // Close the auth popup window
+          try { await chrome.windows.remove(authWindow.id); } catch {}
+          resolve({ ok: true });
+        }
+      } catch {}
+    }, 4000);
+
+    // Also detect if user closes the popup manually
+    chrome.windows.onRemoved.addListener(function onClosed(windowId) {
+      if (windowId === authWindow.id) {
+        chrome.windows.onRemoved.removeListener(onClosed);
+        clearInterval(interval);
+        // Check one last time if token was already set
+        chrome.storage.local.get("xpAccessToken", (data) => {
+          if (data.xpAccessToken) resolve({ ok: true });
+          else resolve({ ok: false, error: "หน้าต่าง Login ถูกปิด" });
+        });
+      }
+    });
+  });
+}
+
+async function getAuthStatus() {
+  const data = await chrome.storage.local.get(["xpAccessToken", "xpUser"]);
+  if (!data.xpAccessToken) return { loggedIn: false };
+  // Validate token
+  try {
+    const host = await getActiveDashboardHost();
+    const resp = await fetch(`${host}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${data.xpAccessToken}` },
+    });
+    if (resp.ok) {
+      const user = await resp.json();
+      await chrome.storage.local.set({ xpUser: user });
+      return { loggedIn: true, user };
+    }
+    // Token expired
+    await chrome.storage.local.remove(["xpAccessToken", "xpUser"]);
+    return { loggedIn: false };
+  } catch {
+    // Network error — trust cached data
+    if (data.xpUser) return { loggedIn: true, user: data.xpUser };
+    return { loggedIn: false };
+  }
+}
+
+async function logout() {
+  await chrome.storage.local.remove(["xpAccessToken", "xpUser"]);
+  return { ok: true };
+}
+
+// ===================== AUTO UPDATE (via Chrome Web Store) =====================
+// เมื่อ publish ผ่าน Chrome Web Store แล้ว Chrome จะ auto-update ให้เองทุกๆ ไม่กี่ชั่วโมง
+// (https://developer.chrome.com/docs/extensions/develop/concepts/extensions-update-lifecycle)
+// Listener นี้ช่วยให้ extension reload ทันทีเมื่อ Chrome download version ใหม่เสร็จ
+// แทนที่จะรอให้ service worker idle นานๆ
+chrome.runtime.onUpdateAvailable.addListener((details) => {
+  console.log(`[XP-BG] Update downloaded: v${details.version} — reloading`);
+  chrome.runtime.reload();
+});
 
 // ===================== CANVA STATE =====================
 let capturedImages = [];
@@ -37,6 +182,28 @@ function extractFilename(str) {
   const last = parts[parts.length - 1]?.trim();
   if (last && last.length > 1) return last.replace(/\.\w+$/, "");
   return "canva-export";
+}
+
+/**
+ * Try to get the Canva design name from the active Canva tab's title.
+ * Returns "" if not found.
+ */
+async function getCanvaDesignNameFromTab() {
+  try {
+    const tabs = await chrome.tabs.query({ url: "*://*.canva.com/*", active: true, currentWindow: true });
+    if (!tabs.length) {
+      const allCanva = await chrome.tabs.query({ url: "*://*.canva.com/*" });
+      if (!allCanva.length) return "";
+      tabs.push(allCanva[0]);
+    }
+    const tab = tabs[0];
+    const title = tab.title || "";
+    let name = title.replace(/\s*[-–—]\s*Canva\s*$/i, "").trim();
+    if (!name || name.toLowerCase() === "canva") return "";
+    return name.replace(/[<>:"/\\|?*]/g, "-").replace(/\s+/g, " ").trim();
+  } catch {
+    return "";
+  }
 }
 
 // Dedup tracker for background-level downloads
@@ -162,7 +329,9 @@ chrome.downloads.onChanged.addListener(async (delta) => {
 
 async function handleCanvaSingleImage(blob, filename) {
   const base64 = await blobToBase64(blob);
-  const dedupedName = dedupFilename(filename || "canva-export");
+  // Prefer design name from Canva tab title
+  const designName = await getCanvaDesignNameFromTab();
+  const dedupedName = dedupFilename(designName || filename || "canva-export");
   const imageData = {
     id: Date.now(),
     base64,
@@ -185,10 +354,12 @@ async function handleCanvaZip(blob, zipFilename) {
   try {
     await ensureOffscreenDocument();
     const base64Zip = await blobToBase64(blob);
+    // Prefer design name from Canva tab title
+    const designName = await getCanvaDesignNameFromTab();
     const result = await chrome.runtime.sendMessage({
       target: "offscreen",
       type: "EXTRACT_ZIP",
-      data: { base64Zip, zipFilename },
+      data: { base64Zip, zipFilename: designName || zipFilename },
     });
     if (result.success && result.images.length > 0) {
       capturedImages = result.images.map((img, index) => ({
@@ -270,7 +441,7 @@ async function downloadImage(base64, filename, mimeType) {
     const downloadId = await chrome.downloads.download({
       url: base64,
       filename: `${safeName}.${ext}`,
-      saveAs: true,
+      saveAs: false,
     });
     setTimeout(() => closeOffscreenDocument(), 1000);
     return { success: true, downloadId };
@@ -299,7 +470,10 @@ async function createZip(images) {
 async function isActiveTabFreepik() {
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    return tabs.some((t) => (t.url || "").toLowerCase().includes("freepik.com"));
+    return tabs.some((t) => {
+      const url = (t.url || "").toLowerCase();
+      return url.includes("freepik.com") || url.includes("magnific.com");
+    });
   } catch {
     return false;
   }
@@ -308,7 +482,10 @@ async function isActiveTabFreepik() {
 async function getFreepikTabId() {
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const fpTab = tabs.find((t) => (t.url || "").toLowerCase().includes("freepik.com"));
+    const fpTab = tabs.find((t) => {
+      const url = (t.url || "").toLowerCase();
+      return url.includes("freepik.com") || url.includes("magnific.com");
+    });
     return fpTab?.id || null;
   } catch {
     return null;
@@ -450,9 +627,8 @@ async function handleMessage(msg, sender) {
       return { ok: true };
     }
     case "fetchRows": {
-      const config = await chrome.storage.local.get(["fpkRowsUrl"]);
-      const rowsUrl = config.fpkRowsUrl;
-      if (!rowsUrl) throw new Error("ยังไม่ได้ตั้งค่า Rows URL");
+      const rowsUrl = msg.rowsUrl;
+      if (!rowsUrl) throw new Error("ยังไม่ได้ระบุ Rows URL");
       const resp = await fetch(rowsUrl);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
@@ -495,6 +671,210 @@ async function handleMessage(msg, sender) {
       }
       return { ok: true };
     }
+    case "getDashboardSessionId": {
+      // Query all open dashboard tabs and read session info from DOM
+      const sessions = [];
+      try {
+        // Query both localhost and 127.0.0.1 — user may use either
+        const [tabs1, tabs2, tabs3] = await Promise.all([
+          chrome.tabs.query({ url: "http://127.0.0.1:3000/*" }),
+          chrome.tabs.query({ url: "http://localhost:3000/*" }),
+          chrome.tabs.query({ url: "https://xflowly.intern-studio.com/*" }),
+        ]);
+        const seen = new Set();
+        const tabs = [...tabs1, ...tabs2, ...tabs3].filter((t) => {
+          if (seen.has(t.id)) return false;
+          seen.add(t.id);
+          return true;
+        });
+        for (const tab of tabs) {
+          try {
+            const results = await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              func: () => ({
+                sessionId: document.documentElement.dataset.xportlySession || null,
+                label: document.documentElement.dataset.xportlyLabel || "",
+              }),
+            });
+            const data = results?.[0]?.result;
+            if (data?.sessionId) {
+              sessions.push({
+                sessionId: data.sessionId,
+                label: data.label || tab.title || "Dashboard",
+                tabId: tab.id,
+              });
+            }
+          } catch (e) {
+            // Tab might not be accessible
+          }
+        }
+      } catch (e) {
+        console.log("[XP-BG] Auto-detect dashboard sessions failed:", e.message);
+      }
+      // Fallback to stored if no tabs found
+      if (sessions.length === 0) {
+        const stored = await chrome.storage.local.get("dashboardSessionId");
+        if (stored.dashboardSessionId) {
+          sessions.push({ sessionId: stored.dashboardSessionId, label: "Dashboard (cached)", tabId: null });
+        }
+      }
+      // Cache first session for fallback
+      if (sessions.length > 0) {
+        await chrome.storage.local.set({ dashboardSessionId: sessions[0].sessionId });
+      }
+      return { sessions, sessionId: sessions[0]?.sessionId || null };
+    }
+
+    // --- Auth messages ---
+    case "startLogin":
+      return await startExtLogin();
+    case "getAuthStatus":
+      return await getAuthStatus();
+    case "logout":
+      return await logout();
+    case "getAuthToken": {
+      const token = await getAuthToken();
+      return { token };
+    }
+    case "focusDashboardTab": {
+      // Focus the dashboard tab that has the matching sessionId
+      const targetSessionId = msg.sessionId;
+      try {
+        const [tabs1, tabs2, tabs3] = await Promise.all([
+          chrome.tabs.query({ url: "http://127.0.0.1:3000/*" }),
+          chrome.tabs.query({ url: "http://localhost:3000/*" }),
+          chrome.tabs.query({ url: "https://xflowly.intern-studio.com/*" }),
+        ]);
+        const seen = new Set();
+        const allTabs = [...tabs1, ...tabs2, ...tabs3].filter((t) => {
+          if (seen.has(t.id)) return false;
+          seen.add(t.id);
+          return true;
+        });
+        // Try to find the exact tab with matching session
+        for (const tab of allTabs) {
+          try {
+            if (targetSessionId) {
+              const results = await chrome.scripting.executeScript({
+                target: { tabId: tab.id },
+                func: () => document.documentElement.dataset.xportlySession || null,
+              });
+              if (results?.[0]?.result === targetSessionId) {
+                await chrome.tabs.update(tab.id, { active: true });
+                await chrome.windows.update(tab.windowId, { focused: true });
+                return { ok: true };
+              }
+            }
+          } catch {}
+        }
+        // Fallback: focus first dashboard tab
+        if (allTabs.length > 0) {
+          await chrome.tabs.update(allTabs[0].id, { active: true });
+          await chrome.windows.update(allTabs[0].windowId, { focused: true });
+          return { ok: true };
+        }
+      } catch {}
+      return { ok: false };
+    }
+
+    // --- Draft & Quick Create messages ---
+    case "fetchDrafts": {
+      const apiUrl = msg.apiUrl || await getActiveDashboardHost();
+      const authHdrs = await getAuthHeaders();
+      const resp = await fetch(`${apiUrl}/api/drafts`, { headers: authHdrs });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const drafts = await resp.json();
+      return { drafts };
+    }
+    case "submitDraft": {
+      const apiUrl = msg.apiUrl || await getActiveDashboardHost();
+      const formData = new FormData();
+      if (msg.imageBlob) {
+        formData.append("image", msg.imageBlob, msg.filename || "image.png");
+      }
+      const authHdrs = await getAuthHeaders();
+      const resp = await fetch(`${apiUrl}/api/drafts/${msg.draftId}/submit`, {
+        method: "POST",
+        headers: authHdrs,
+        body: formData,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const result = await resp.json();
+      return { ok: true, job: result };
+    }
+    case "fetchBrands": {
+      const apiUrl = msg.apiUrl || await getActiveDashboardHost();
+      const authHdrs = await getAuthHeaders();
+      const resp = await fetch(`${apiUrl}/api/brands`, { headers: authHdrs });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const brands = await resp.json();
+      return { brands };
+    }
+    case "createJob": {
+      const apiUrl = msg.apiUrl || await getActiveDashboardHost();
+      const authHdrs = await getAuthHeaders();
+      const resp = await fetch(`${apiUrl}/api/jobs`, {
+        method: "POST",
+        headers: authHdrs,
+        body: msg.formData,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const result = await resp.json();
+      return { ok: true, job: result };
+    }
+    case "fetchThumbnail": {
+      const apiUrl = msg.apiUrl || await getActiveDashboardHost();
+      const authHdrs = await getAuthHeaders();
+      const resp = await fetch(`${apiUrl}/api/canva/thumbnail?designId=${encodeURIComponent(msg.designId)}`, { headers: authHdrs });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      return { thumbnail: data.thumbnail || null };
+    }
+    case "quickCreateJob": {
+      const apiUrl = msg.apiUrl || await getActiveDashboardHost();
+      const authHdrs = await getAuthHeaders();
+      const formData = new FormData();
+      formData.append("brand", msg.brand);
+      formData.append("template_id", msg.templateId);
+      // Dynamic field values (new way)
+      if (msg.fieldValues && Object.keys(msg.fieldValues).length > 0) {
+        formData.append("field_values", JSON.stringify(msg.fieldValues));
+        // Also send legacy fields for backward compatibility
+        if (msg.fieldValues["บรรทัดเน้น"]) formData.append("highlight_line", msg.fieldValues["บรรทัดเน้น"]);
+        if (msg.fieldValues["บรรทัดรอง"]) formData.append("sub_line", msg.fieldValues["บรรทัดรอง"]);
+        if (msg.fieldValues["บรรทัดที่ 3"]) formData.append("line_3", msg.fieldValues["บรรทัดที่ 3"]);
+      } else {
+        // Legacy fallback
+        formData.append("highlight_line", msg.highlightLine || "");
+        formData.append("sub_line", msg.subLine || "");
+        if (msg.line3) formData.append("line_3", msg.line3);
+      }
+      // Convert base64 back to blob for FormData
+      if (msg.imageBase64) {
+        const fetchResp = await fetch(msg.imageBase64);
+        const imageBlob = await fetchResp.blob();
+        formData.append("image", imageBlob, msg.imageFilename || "image.png");
+      }
+      const resp = await fetch(`${apiUrl}/api/jobs`, {
+        method: "POST",
+        headers: authHdrs,
+        body: formData,
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${resp.status}`);
+      }
+      const result = await resp.json();
+      return { ok: true, job: result };
+    }
+    case "pollJobStatus": {
+      const apiUrl = msg.apiUrl || await getActiveDashboardHost();
+      const authHdrs = await getAuthHeaders();
+      const resp = await fetch(`${apiUrl}/api/jobs/${msg.jobId}/status?_=${Date.now()}`, { headers: authHdrs });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const job = await resp.json();
+      return { job };
+    }
 
     default:
       return { success: false, error: "Unknown message type" };
@@ -518,7 +898,7 @@ chrome.runtime.onInstalled.addListener(() => {
     if (Object.keys(updates).length > 0) chrome.storage.local.set(updates);
   });
   chrome.storage.session.remove("capturedImages");
-  console.log("[XP-BG] Xportly v2.0 installed/updated");
+  console.log("[XP-BG] Xportly v4.3 installed/updated");
 });
 
 // =============================================================
@@ -544,8 +924,8 @@ chrome.action.onClicked.addListener(async (tab) => {
     return;
   }
 
-  // On Freepik — show settings modal
-  if (url.includes("freepik.com") && tab.id) {
+  // On Freepik / Magnific — show settings modal
+  if ((url.includes("freepik.com") || url.includes("magnific.com")) && tab.id) {
     try {
       await chrome.tabs.sendMessage(tab.id, { type: "showSettingsModal" });
     } catch {
@@ -565,6 +945,28 @@ chrome.action.onClicked.addListener(async (tab) => {
     }
     return;
   }
+
+  // On Shutterstock — show settings modal
+  if (url.includes("shutterstock.com") && tab.id) {
+    try {
+      await chrome.tabs.sendMessage(tab.id, { type: "showSettingsModal" });
+    } catch {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ["content-shutterstock.js"],
+      });
+      await chrome.scripting.insertCSS({
+        target: { tabId: tab.id },
+        files: ["shutterstock-modal.css"],
+      });
+      setTimeout(async () => {
+        try {
+          await chrome.tabs.sendMessage(tab.id, { type: "showSettingsModal" });
+        } catch {}
+      }, 300);
+    }
+    return;
+  }
 });
 
-console.log("[XP-BG] Xportly v2.0 background started");
+console.log("[XP-BG] Xportly v4.3 background started");

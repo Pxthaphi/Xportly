@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Xportly",
-  "version": "2.0.0",
-  "description": "All-in-one image workflow — Optimize Canva exports (format, compress, resize) & send Freepik images to Google Drive via n8n webhook.",
+  "version": "4.3.0",
+  "description": "Optimize Canva exports & send Freepik/Shutterstock images to Dashboard or Google Drive via n8n webhook.",
   "permissions": [
     "activeTab",
     "downloads",
@@ -17,8 +17,17 @@
     "https://www.freepik.com/*",
     "https://freepik.com/*",
     "https://*.freepik.com/*",
+    "https://www.magnific.com/*",
+    "https://magnific.com/*",
+    "https://*.magnific.com/*",
+    "https://www.shutterstock.com/*",
+    "https://shutterstock.com/*",
+    "https://*.shutterstock.com/*",
     "https://flow.intern-studio.com/*",
-    "<all_urls>"
+    "https://xportly.intern-studio.com/*",
+    "https://xflowly.intern-studio.com/*",
+    "http://127.0.0.1:3000/*",
+    "http://localhost:3000/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -32,9 +41,16 @@
       "all_frames": true
     },
     {
-      "matches": ["https://www.freepik.com/*", "https://freepik.com/*"],
+      "matches": ["https://www.freepik.com/*", "https://freepik.com/*", "https://www.magnific.com/*", "https://magnific.com/*"],
       "js": ["content-freepik.js"],
       "css": ["freepik-modal.css"],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    },
+    {
+      "matches": ["https://www.shutterstock.com/*", "https://shutterstock.com/*"],
+      "js": ["content-shutterstock.js"],
+      "css": ["shutterstock-modal.css"],
       "run_at": "document_start",
       "world": "ISOLATED"
     }
@@ -45,8 +61,12 @@
       "matches": ["https://*.canva.com/*", "https://*.canva.cn/*"]
     },
     {
-      "resources": ["injector-freepik.js"],
-      "matches": ["https://www.freepik.com/*", "https://freepik.com/*"]
+      "resources": ["injector-freepik.js", "icons/efinanceThai-logo.webp", "icons/efin.finance-logo.webp", "icons/ESG-logo.webp", "icons/Logo-White.png"],
+      "matches": ["https://www.freepik.com/*", "https://freepik.com/*", "https://www.magnific.com/*", "https://magnific.com/*"]
+    },
+    {
+      "resources": ["injector-shutterstock.js", "icons/efinanceThai-logo.webp", "icons/efin.finance-logo.webp", "icons/ESG-logo.webp", "icons/Logo-White.png"],
+      "matches": ["https://www.shutterstock.com/*", "https://shutterstock.com/*"]
     }
   ],
   "action": {
